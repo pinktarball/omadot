@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "local.omadot",
+  "name": "omadot",
+  "version": "1.0.0",
+  "author": "omadot",
+  "license": "MIT",
+  "description": "Visual and CLI dotfiles manager for Omarchy using a bare Git repository",
+  "kinds": ["bar-widget", "panel", "service"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "panel": "Panel.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "omadot",
+    "description": "Dotfiles status and commit manager",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+# omadot-plugin-managed
+"""Manage a HOME work tree with a bare Git repository."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = HOME / ".config/omadot/config.json"
+STATE = HOME / ".local/state/omadot/state.json"
+DEFAULT_REPO = HOME / ".dotfiles"
+DEFAULT_CONFIG = {
+    "repoPath": str(DEFAULT_REPO), "projectMode": "", "provider": "auto",
+    "model": "", "command": "", "schedule": "off", "time": "20:00",
+    "autoPush": False,
+}
+EXCLUDES = [
+    ".config/omarchy/plugins/*", ".config/omadot/", "*auth*", "*token*", "*secret*", "*credential*",
+    "*.pem", "*.key", ".ssh/id_*", ".ssh/known_hosts",
+    ".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/tmp/",
+    ".gemini/history/", ".gemini/antigravity-cli/", ".local/state/omadot/",
+]
+
+
+def config():
+    try:
+        value = json.loads(CONFIG.read_text())
+        return {**DEFAULT_CONFIG, **(value if isinstance(value, dict) else {})}
+    except (OSError, ValueError):
+        return DEFAULT_CONFIG.copy()
+
+
+def save_config(value):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(value, indent=2) + "\n")
+    CONFIG.chmod(0o600)
+
+
+def repo_dir():
+    return Path(config().get("repoPath", str(DEFAULT_REPO))).expanduser()
+
+
+def exclude_file():
+    return repo_dir() / "info/exclude"
+
+
+def git(*args, check=True, text=True, input_data=None):
+    command = ["/usr/bin/git", f"--git-dir={repo_dir()}", f"--work-tree={HOME}", *args]
+    return subprocess.run(command, input=input_data, capture_output=True, text=text, check=check)
+
+
+def safe_path(raw):
+    path = Path(raw)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise ValueError("path must be relative to HOME and cannot contain '..'")
+    return path.as_posix()
+
+
+def selected_repo(raw):
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = HOME / path
+    path = Path(os.path.abspath(path))
+    if path == HOME or HOME not in path.parents:
+        raise ValueError("choose a dotfiles directory inside HOME, such as ~/.dotfiles")
+    resolved_parent = path.parent.resolve()
+    if resolved_parent != HOME and HOME not in resolved_parent.parents:
+        raise ValueError("the selected parent folder resolves outside HOME")
+    path = resolved_parent / path.name
+    return path
+
+
+def dependencies():
+    return {"git": shutil.which("git") is not None, "gitleaks": shutil.which("gitleaks") is not None}
+
+
+def repo_exists():
+    if not repo_dir().is_dir():
+        return False
+    try:
+        result = subprocess.run(["/usr/bin/git", f"--git-dir={repo_dir()}", "rev-parse", "--is-bare-repository"], capture_output=True, text=True)
+        return result.returncode == 0 and result.stdout.strip() == "true"
+    except OSError:
+        return False
+
+
+def has_commit():
+    return repo_exists() and git("rev-parse", "--verify", "HEAD", check=False).returncode == 0
+
+
+def sync_excludes():
+    target = exclude_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = target.read_text() if target.exists() else ""
+    relative_repo = repo_dir().relative_to(HOME).as_posix().rstrip("/") + "/"
+    additions = [line for line in [relative_repo, *EXCLUDES] if line not in existing.splitlines()]
+    if additions:
+        target.write_text(existing + ("" if not existing or existing.endswith("\n") else "\n") + "\n".join(additions) + "\n")
+
+
+def configure_repo(path, mode):
+    value = config()
+    value.update(repoPath=str(path), projectMode=mode)
+    save_config(value)
+    git("config", "--local", "status.showUntrackedFiles", "no")
+    git("config", "--local", "push.default", "current")
+    sync_excludes()
+    install_hook()
+
+
+def install_alias():
+    alias = "alias dot=" + shlex.quote(f"/usr/bin/git --git-dir={repo_dir()} --work-tree=$HOME")
+    for name in (".bashrc", ".zshrc"):
+        target = HOME / name
+        if name == ".bashrc" or target.exists():
+            if not target.exists():
+                target.touch()
+            contents = target.read_text(errors="replace")
+            if "alias dot=" not in contents:
+                with target.open("a") as output:
+                    output.write("\n" + alias + "\n")
+
+
+def alias_installed():
+    for name in (".bashrc", ".zshrc"):
+        target = HOME / name
+        if target.exists() and "alias dot=" in target.read_text(errors="replace"):
+            return True
+    return False
+
+
+def install_cli():
+    source = Path(__file__).resolve()
+    target = HOME / ".local/bin/omadot"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        return "An existing omadot symlink was left unchanged."
+    try:
+        managed = "omadot-plugin-managed" in target.read_text(errors="replace")
+    except OSError:
+        managed = False
+    if target.exists() and not managed:
+        return "An existing ~/.local/bin/omadot was left unchanged. The plugin uses its own CLI directly."
+    shutil.copy2(source, target)
+    target.chmod(0o755)
+    return "CLI ready at ~/.local/bin/omadot."
+
+
+HOOK_MARKER = "# omadot-managed-hook"
+HOOK_BODY = r'''#!/usr/bin/env bash
+# omadot-managed-hook
+set -euo pipefail
+home="${HOME:?}"
+git=(/usr/bin/git --git-dir=REPO_PATH --work-tree="$home")
+repo=REPO_PATH
+meta="$home/.local/share/dotfiles-meta"
+owner="$home/.local/state/omadot/metadata-owned"
+managed=false
+if [[ -f "$owner" ]] && [[ "$(cat "$owner")" == "$repo" ]]; then
+  managed=true
+elif ! "${git[@]}" rev-parse --verify HEAD >/dev/null 2>&1 &&
+    [[ ! -e "$meta/pkglist.txt" && ! -e "$meta/aurlist.txt" && ! -e "$meta/omarchy-plugins.json" ]]; then
+    mkdir -p "$(dirname "$owner")"
+    printf '%s\n' "$repo" > "$owner"
+    managed=true
+fi
+if [[ "$managed" == true ]]; then
+  mkdir -p "$meta"
+  if command -v pacman >/dev/null; then
+    pacman -Qqen > "$meta/pkglist.txt"
+    pacman -Qqem > "$meta/aurlist.txt"
+  fi
+  if command -v omarchy >/dev/null; then
+    plugin_list=$(omarchy plugin list --json 2>/dev/null || true)
+    if printf '%s' "$plugin_list" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+      printf '%s\n' "$plugin_list" > "$meta/omarchy-plugins.json"
+    else
+      printf '[]\n' > "$meta/omarchy-plugins.json"
+    fi
+  else
+    printf '[]\n' > "$meta/omarchy-plugins.json"
+  fi
+  "${git[@]}" add -- .local/share/dotfiles-meta
+else
+  printf '%s\n' 'omadot: existing package metadata and repository files were left untouched.'
+fi
+if ! command -v gitleaks >/dev/null; then
+  printf '%s\n' 'omadot: gitleaks is missing. Install it from the omadot Setup screen.' >&2
+  exit 1
+fi
+output=$(gitleaks protect --staged --verbose --redact 2>&1) || { printf '%s\n' "$output" >&2; exit 1; }
+'''
+
+
+def install_hook():
+    hook = repo_dir() / "hooks/pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    if hook.is_symlink():
+        return "An existing pre-commit hook symlink was preserved. omadot commits still scan for secrets."
+    if hook.exists() and HOOK_MARKER not in hook.read_text(errors="replace"):
+        return "An existing pre-commit hook was preserved. omadot commits still run the secret scan."
+    content = HOOK_BODY.replace("REPO_PATH", shlex.quote(str(repo_dir())))
+    hook.write_text(content)
+    hook.chmod(0o755)
+    return "Automatic secret scan is enabled for dot commits."
+
+
+def create_repo(raw):
+    path = selected_repo(raw)
+    if path.exists() or path.is_symlink():
+        raise RuntimeError(f"{path} already exists. Choose another folder; nothing was changed.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    previous = config()
+    previous.update(repoPath=str(path), projectMode="new")
+    save_config(previous)
+    try:
+        subprocess.run(["/usr/bin/git", "init", "--bare", str(path)], check=True, capture_output=True, text=True)
+        configure_repo(path, "new")
+    except Exception:
+        save_config({**previous, "repoPath": str(DEFAULT_REPO), "projectMode": ""})
+        raise
+    print(f"Empty dotfiles repository created at {path}. No existing HOME files were changed.")
+
+
+def connect_repo(url, raw):
+    path = selected_repo(raw)
+    if path.exists() or path.is_symlink():
+        raise RuntimeError(f"{path} already exists. Choose another folder; nothing was changed.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(["/usr/bin/git", "clone", "--bare", url, str(path)], capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Git could not clone that repository")
+    value = config()
+    value.update(repoPath=str(path), projectMode="existing")
+    save_config(value)
+    git("read-tree", "HEAD")
+    configure_repo(path, "existing")
+    print("Repository connected without checking out or replacing any HOME files.")
+
+
+def entries():
+    if not repo_exists():
+        return [], ""
+    result = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False, text=False)
+    if result.returncode:
+        return [], result.stderr.decode(errors="replace").strip()
+    parts = result.stdout.decode(errors="surrogateescape").split("\0")
+    files = []
+    index = 0
+    while index < len(parts) and parts[index]:
+        item = parts[index]
+        index += 1
+        if len(item) < 4:
+            continue
+        state, path = item[:2], item[3:]
+        if state[0] in "RC" or state[1] in "RC":
+            index += 1
+        files.append({"path": path, "status": state, "untracked": state == "??"})
+    return files, ""
+
+
+def tree_items():
+    if not has_commit():
+        return []
+    result = git("ls-tree", "-r", "-z", "HEAD", check=False, text=False)
+    current, _ = entries()
+    current_by_path = {row["path"]: row["status"] for row in current}
+    items = []
+    for row in result.stdout.split(b"\0"):
+        if not row:
+            continue
+        meta, raw_path = row.split(b"\t", 1)
+        mode = meta.split(b" ", 1)[0].decode()
+        path = raw_path.decode(errors="surrogateescape")
+        target = HOME / path
+        if mode == "120000":
+            state = "remote-symlink"
+        elif mode not in ("100644", "100755"):
+            state = "unsupported"
+        elif not target.exists() and not target.is_symlink():
+            state = "missing"
+        elif target.is_symlink():
+            state = "symlink"
+        elif not target.is_file():
+            state = "directory"
+        else:
+            state = "same" if path not in current_by_path else "different"
+        worktree_status = current_by_path.get(path, "  ")
+        if state != "same" and worktree_status[0] != " " and worktree_status[1] == " ":
+            state = "kept"
+        items.append({"path": path, "state": state, "mode": mode})
+    return items
+
+
+def remote_info():
+    remote = git("remote", "get-url", "origin", check=False)
+    branch = git("symbolic-ref", "--short", "HEAD", check=False)
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False)
+    result = {
+        "url": remote.stdout.strip() if remote.returncode == 0 else "",
+        "branch": branch.stdout.strip() if branch.returncode == 0 else "",
+        "upstream": upstream.stdout.strip() if upstream.returncode == 0 else "",
+        "ahead": 0,
+        "behind": 0,
+    }
+    if result["upstream"]:
+        counts = git("rev-list", "--left-right", "--count", "HEAD...@{upstream}", check=False)
+        try:
+            result["ahead"], result["behind"] = map(int, counts.stdout.split())
+        except (ValueError, TypeError):
+            pass
+    return result
+
+
+def branch_names():
+    result = git("for-each-ref", "--format=%(refname:short)", "refs/heads", check=False)
+    return [name for name in result.stdout.splitlines() if name]
+
+
+def main_branch(branches=None):
+    branches = branches if branches is not None else branch_names()
+    remote_head = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    if remote_head.returncode == 0 and remote_head.stdout.strip().startswith("origin/"):
+        candidate = remote_head.stdout.strip().removeprefix("origin/")
+        if candidate in branches:
+            return candidate
+    for candidate in ("main", "master"):
+        if candidate in branches:
+            return candidate
+    return branches[0] if branches else ""
+
+
+def tag_names():
+    result = git("tag", "--list", "--sort=-creatordate", check=False)
+    return [name for name in result.stdout.splitlines() if name][:20]
+
+
+def tag_current(raw):
+    if not has_commit():
+        raise RuntimeError("Create a commit before marking a known-good version.")
+    name = raw.strip() or dt.date.today().isoformat()
+    valid = git("check-ref-format", f"refs/tags/{name}", check=False)
+    if valid.returncode:
+        raise RuntimeError("Use a valid Git tag name, such as 2026-12-29 or 2026-12-29-2.")
+    exists = git("show-ref", "--verify", "--quiet", f"refs/tags/{name}", check=False)
+    if exists.returncode == 0:
+        raise RuntimeError(f"Tag {name} already exists. Choose {name}-2 or enter another name.")
+    result = git("tag", name, "HEAD", check=False)
+    if result.returncode:
+        raise RuntimeError((result.stdout + result.stderr).strip() or "Could not create the tag.")
+    print(f"Marked the current commit as known-good: {name}")
+
+
+def push_tags():
+    if not tag_names():
+        raise RuntimeError("There are no tags to push yet.")
+    if not remote_info()["url"]:
+        raise RuntimeError("Add an origin URL in Settings before pushing tags.")
+    result = git("push", "origin", "--tags", check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        raise RuntimeError(output or "Tag push failed. Nothing was force-pushed.")
+    print(output or "Pushed tags to origin.")
+
+
+def require_clean_tracked_worktree(action):
+    pending, error = entries()
+    if error:
+        raise RuntimeError(error)
+    if any(not item["untracked"] for item in pending):
+        raise RuntimeError(f"Commit or resolve tracked HOME changes before {action}. No HOME files were changed.")
+
+
+def checked_branch_name(name):
+    name = name.strip()
+    result = git("check-ref-format", "--branch", name, check=False)
+    if not name or result.returncode:
+        raise RuntimeError("Use a valid branch name, such as laptop or test-theme.")
+    return name
+
+
+def switch_branch(name):
+    name = checked_branch_name(name)
+    require_clean_tracked_worktree("switching branches")
+    if name not in branch_names():
+        raise RuntimeError(f"Branch {name} does not exist. Create it first.")
+    current = remote_info()["branch"]
+    if name == current:
+        print(f"Already on {name}.")
+        return
+    result = git("switch", name, check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        if "would be overwritten" in output or "untracked working tree files" in output:
+            raise RuntimeError(f"Switch stopped because branch {name} would overwrite an untracked HOME file. Nothing was changed.")
+        raise RuntimeError(output or f"Could not switch to {name}. HOME files were left unchanged.")
+    print(output or f"Switched HOME configuration to branch {name}.")
+
+
+def create_branch(name):
+    name = checked_branch_name(name)
+    require_clean_tracked_worktree("creating a branch")
+    if name in branch_names():
+        raise RuntimeError(f"Branch {name} already exists. Choose another name.")
+    result = git("switch", "-c", name, check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        raise RuntimeError(output or f"Could not create branch {name}. HOME files were left unchanged.")
+    print(output or f"Created and switched to {name}.")
+
+
+def merge_current_into_main():
+    require_clean_tracked_worktree("merging into the main branch")
+    current = remote_info()["branch"]
+    main = main_branch()
+    if not current or not main:
+        raise RuntimeError("This repository does not have a local main branch yet.")
+    if current == main:
+        raise RuntimeError(f"You are already on {main}.")
+    ancestor = git("merge-base", "--is-ancestor", main, current, check=False)
+    if ancestor.returncode:
+        raise RuntimeError(f"{current} and {main} have diverged. Nothing was merged; resolve the histories manually.")
+    switched = git("switch", main, check=False)
+    output = (switched.stdout + switched.stderr).strip()
+    if switched.returncode:
+        if "would be overwritten" in output or "untracked working tree files" in output:
+            raise RuntimeError(f"Could not switch to {main} because an untracked HOME file would be overwritten. Nothing was changed.")
+        raise RuntimeError(output or f"Could not switch to {main}. No merge was made.")
+    merged = git("merge", "--ff-only", current, check=False)
+    output = (merged.stdout + merged.stderr).strip()
+    if merged.returncode:
+        raise RuntimeError(output or "Fast-forward merge failed. Inspect the repository before continuing.")
+    print(output or f"Merged {current} into {main}.")
+
+
+def set_remote(url):
+    url = url.strip()
+    if not url or "\n" in url:
+        raise RuntimeError("Enter a Git remote URL on one line.")
+    existing = git("remote", "get-url", "origin", check=False)
+    if existing.returncode == 0:
+        if existing.stdout.strip() == url:
+            print("That origin URL is already configured.")
+            return
+        git("remote", "set-url", "origin", url)
+        print("Updated origin. Nothing has been pushed or fetched.")
+    else:
+        git("remote", "add", "origin", url)
+        print("Added origin. Nothing has been pushed or fetched.")
+
+
+def push_current():
+    if not has_commit():
+        raise RuntimeError("Create a commit before pushing.")
+    remote = remote_info()
+    if not remote["url"]:
+        raise RuntimeError("Add an origin URL in Settings before pushing.")
+    result = git("push", "--set-upstream", "origin", "HEAD", check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        raise RuntimeError(output or "Push failed. Nothing was force-pushed.")
+    print(output or f"Pushed {remote['branch'] or 'current branch'} to origin.")
+
+
+def pull_current():
+    if not has_commit():
+        raise RuntimeError("Create a commit before pulling.")
+    pending, error = entries()
+    if error:
+        raise RuntimeError(error)
+    if any(not item["untracked"] for item in pending):
+        raise RuntimeError("Commit or resolve your HOME changes before pulling. No HOME files were changed.")
+    remote = remote_info()
+    if not remote["url"]:
+        raise RuntimeError("Add an origin URL in Settings before pulling.")
+    if not remote["branch"]:
+        raise RuntimeError("This repository is not on a branch; switch to a branch before pulling.")
+    fetched = git("fetch", "origin", check=False)
+    if fetched.returncode:
+        raise RuntimeError((fetched.stdout + fetched.stderr).strip() or "Fetch failed. HOME files were not changed.")
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False)
+    if upstream.returncode:
+        candidate = f"origin/{remote['branch']}"
+        exists = git("show-ref", "--verify", "--quiet", f"refs/remotes/{candidate}", check=False)
+        if exists.returncode:
+            raise RuntimeError("Origin has no matching branch yet. Push this branch first.")
+        git("branch", f"--set-upstream-to={candidate}", remote["branch"])
+    result = git("merge", "--ff-only", "@{upstream}", check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        if "Not possible to fast-forward" in output:
+            raise RuntimeError("Origin and this branch have diverged. Nothing was merged or overwritten; merge the histories manually or choose a branch.")
+        if "would be overwritten by merge" in output:
+            raise RuntimeError("Pull would replace an untracked HOME file. Move or review that file first; nothing was changed.")
+        raise RuntimeError(output or "Pull stopped because the histories cannot fast-forward. HOME files were not changed.")
+    print(output or "Already up to date.")
+
+
+def setup_status():
+    ready = repo_exists()
+    items = tree_items() if ready else []
+    pending, error = entries() if ready else ([], "")
+    value = config()
+    hook_path = repo_dir() / "hooks/pre-commit"
+    try:
+        hook_text = hook_path.read_text(errors="replace")
+    except OSError:
+        hook_text = ""
+    hook = "omadot" if HOOK_MARKER in hook_text else ("other" if hook_path.exists() else "missing")
+    return {
+        "initialized": ready,
+        "hasCommit": has_commit() if ready else False,
+        "projectMode": value.get("projectMode", ""),
+        "repoPath": str(repo_dir()),
+        "remote": remote_info() if ready else {"url": "", "branch": "", "upstream": "", "ahead": 0, "behind": 0},
+        "branches": branch_names() if ready else [],
+        "mainBranch": main_branch() if ready else "",
+        "tags": tag_names() if ready else [],
+        "suggestedTag": dt.date.today().isoformat(),
+        "dependencies": dependencies(),
+        "shellAlias": alias_installed(),
+        "hook": hook,
+        "pending": len(pending), "files": pending[:100], "error": error,
+        "trackedPending": sum(1 for item in pending if not item["untracked"]),
+        "review": items[:200],
+        "reviewCount": len(items),
+        "differentCount": sum(1 for item in items if item["state"] not in ("same", "kept")),
+        "reviewTruncated": len(items) > 200,
+        "summary": error or (f"{len(pending)} pending changes" if pending else "Clean"),
+    }
+
+
+def add_ignore(path):
+    target = exclude_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = target.read_text() if target.exists() else ""
+    if path not in existing.splitlines():
+        target.write_text(existing + ("" if not existing or existing.endswith("\n") else "\n") + path + "\n")
+
+
+def resolve_home_file(path):
+    relative = safe_path(path)
+    target = HOME / relative
+    repository = repo_dir()
+    if target == repository or repository in target.parents:
+        raise RuntimeError("That path is inside the Git directory; it cannot be installed into HOME.")
+    if not target.parent.resolve().is_relative_to(HOME):
+        raise RuntimeError("The parent folder resolves outside HOME; file left unchanged.")
+    return relative, target
+
+
+def install_remote_file(path):
+    relative, target = resolve_home_file(path)
+    rows = [item for item in tree_items() if item["path"] == relative]
+    if not rows:
+        raise RuntimeError("That path is not tracked by the connected repository.")
+    item = rows[0]
+    if item["state"] in ("remote-symlink", "unsupported", "directory", "unreadable"):
+        raise RuntimeError("That file type cannot be installed automatically. Your HOME copy was left unchanged.")
+    content = git("show", f"HEAD:{relative}", text=False).stdout
+    backup = None
+    if target.exists() or target.is_symlink():
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup = HOME / ".local/state/omadot/backups" / stamp / relative
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, backup, follow_symlinks=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".omadot-", delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(content)
+    try:
+        if backup:
+            target.unlink()
+        os.chmod(temp, 0o755 if item["mode"] == "100755" else 0o644)
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(f"Installed {relative}." + (f" Previous file saved to {backup}." if backup else ""))
+
+
+def diff_text(cached=True):
+    args = ["diff", "--cached", "--no-ext-diff", "--unified=2"] if cached else ["diff", "--no-ext-diff", "--unified=2"]
+    return git(*args, check=False).stdout[:120000]
+
+
+def heuristic():
+    stat = git("diff", "--cached", "--stat", check=False).stdout.strip()
+    rows = [line.strip() for line in stat.splitlines() if line.strip()]
+    return "\n".join(f"- {line}" for line in rows[-30:]) or "- Add initial dotfiles snapshot"
+
+
+def discover_ai():
+    for name in ("omarchy-ai", "gemini", "claude", "codex", "sgpt", "llm", "ollama"):
+        if shutil.which(name):
+            return name
+    for key, name in (("GEMINI_API_KEY", "gemini-api"), ("ANTHROPIC_API_KEY", "anthropic-api"),
+                      ("OPENAI_API_KEY", "openai"), ("XAI_API_KEY", "xai")):
+        if os.environ.get(key):
+            return name
+    return ""
+
+
+def ask_backend(diff, test=False):
+    cfg = config()
+    provider = str(cfg.get("provider", "auto")).lower()
+    model = str(cfg.get("model", ""))[:120]
+    system = "Summarize staged dotfiles changes in 3–6 concise bullets. Describe configuration or behavior changes, ignore whitespace noise, and do not use markdown code fences."
+    prompt = "Staged git diff:\n\n" + diff[:100000]
+    if test:
+        system, prompt = "Reply with exactly: omadot AI connection works.", "Test the configured AI backend."
+    combined = system + "\n\n" + prompt
+    selected = discover_ai() if provider == "auto" else provider
+    try:
+        if selected == "omarchy-ai" and shutil.which(selected):
+            args, data = [selected], combined
+        elif selected == "ollama" and shutil.which(selected):
+            args, data = [selected, "run", model or "qwen2.5-coder:7b"], combined
+        elif selected in ("gemini", "claude", "codex", "sgpt", "llm") and shutil.which(selected):
+            args = {"gemini": ["gemini", "-p", combined], "claude": ["claude", "-p", combined],
+                    "codex": ["codex", "exec", "--skip-git-repo-check", "-"], "sgpt": ["sgpt", combined],
+                    "llm": ["llm", "-m", model or "default"]}[selected]
+            data = combined if selected in ("codex", "llm") else None
+        else:
+            args, data = [], None
+        if args:
+            result = subprocess.run(args, input=data, text=True, capture_output=True, timeout=90, check=True)
+            return result.stdout.strip()[:10000]
+        if selected == "gemini-api":
+            payload = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"parts": [{"text": prompt}]}]}
+            request = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model or 'gemini-2.0-flash'}:generateContent",
+                data=json.dumps(payload).encode(), headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"], "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.loads(response.read(2_000_000))
+            return value["candidates"][0]["content"]["parts"][0]["text"].strip()[:10000]
+        if selected == "anthropic-api":
+            payload = {"model": model or "claude-3-5-haiku-latest", "max_tokens": 800, "system": system, "messages": [{"role": "user", "content": prompt}]}
+            request = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps(payload).encode(),
+                headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01", "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.loads(response.read(2_000_000))
+            return "\n".join(block.get("text", "") for block in value.get("content", [])).strip()[:10000]
+        endpoints = {"openai": ("OPENAI_API_KEY", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+                     "chatgpt": ("OPENAI_API_KEY", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+                     "xai": ("XAI_API_KEY", "https://api.x.ai/v1/chat/completions", "grok-2-latest"),
+                     "grok": ("XAI_API_KEY", "https://api.x.ai/v1/chat/completions", "grok-2-latest")}
+        if selected in endpoints:
+            key, url, default_model = endpoints[selected]
+            payload = {"model": model or default_model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+            request = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                headers={"Authorization": "Bearer " + os.environ[key], "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                value = json.loads(response.read(2_000_000))
+            return value["choices"][0]["message"]["content"].strip()[:10000]
+        if selected == "custom" and cfg.get("command"):
+            result = subprocess.run(shlex.split(cfg["command"]), input=combined, text=True, capture_output=True, timeout=90, check=True)
+            return result.stdout.strip()[:10000]
+        if test:
+            raise RuntimeError("No AI provider is configured or available.")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        if test:
+            raise RuntimeError(f"AI backend test failed: {error}") from error
+        print(f"omadot: AI backend unavailable; using file summary: {error}", file=sys.stderr)
+    return heuristic()
+
+
+def gitleaks_scan():
+    if not shutil.which("gitleaks"):
+        raise RuntimeError("Gitleaks is missing. Open Setup and choose Install requirements.")
+    result = subprocess.run(["gitleaks", "protect", "--staged", "--verbose", "--redact"], capture_output=True, text=True)
+    if result.returncode:
+        message = result.stdout + result.stderr
+        raise RuntimeError(message.strip() or "Gitleaks stopped the commit because it found a secret.")
+
+
+def perform_commit(title, body, push=False):
+    if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        raise RuntimeError("Nothing is staged. Review files and stage changes first.")
+    gitleaks_scan()
+    result = git("commit", "-m", title, "-m", body, check=False)
+    output = result.stdout + result.stderr
+    record_state(timestamp=dt.datetime.now().isoformat(), status=result.returncode, message=output[-4000:])
+    if result.returncode:
+        raise RuntimeError(output.strip() or "Commit failed.")
+    if push:
+        result = git("push", check=False)
+        output = result.stdout + result.stderr
+        record_state(timestamp=dt.datetime.now().isoformat(), status=result.returncode, message=output[-4000:])
+        if result.returncode:
+            raise RuntimeError(output.strip() or "Push failed.")
+    return output
+
+
+def record_state(**updates):
+    try:
+        value = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        value = {}
+    value.update(updates)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def install_dependencies():
+    missing = [name for name, available in dependencies().items() if not available]
+    if not missing:
+        print("Git and Gitleaks are ready.")
+        return
+    if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
+        command = "omarchy-pkg-add " + " ".join(missing)
+        subprocess.Popen(["omarchy-launch-floating-terminal-with-presentation", command], start_new_session=True)
+    elif shutil.which("pkexec") and shutil.which("pacman"):
+        subprocess.Popen(["pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", *missing], start_new_session=True)
+    else:
+        raise RuntimeError("Could not find Omarchy's package installer or polkit. Install Git and Gitleaks through the Setup screen on Omarchy.")
+    print("Omarchy opened its package installer. Return here when it finishes.")
+
+
+def scheduled():
+    cfg = config()
+    mode, when = cfg.get("schedule", "off"), str(cfg.get("time", "20:00"))
+    now = dt.datetime.now()
+    if mode == "off" or now.strftime("%H:%M") != when or not repo_exists():
+        return
+    key = now.strftime("%Y-%m-%d" if mode == "daily" else "%G-W%V" if mode == "weekly" else "%Y-%m")
+    try:
+        state = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if state.get("lastRun") == key:
+        return
+    files, error = entries()
+    if error or not any(not row["untracked"] for row in files):
+        return
+    git("add", "-u")
+    try:
+        gitleaks_scan()
+        summary = ask_backend(diff_text())
+        output = perform_commit(now.strftime("%Y-%m-%d"), summary, cfg.get("autoPush", False))
+        result_code, message = 0, output
+    except RuntimeError as error:
+        result_code, message = 1, str(error)
+        record_state(timestamp=now.isoformat(), status=1, message=message[-4000:])
+    record_state(lastRun=key, timestamp=now.isoformat(), status=result_code, message=message[-4000:])
+    subprocess.run(["notify-send", "-a", "omadot", "omadot scheduled commit", "Success" if result_code == 0 else message[-500:]], check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="omadot")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("setup-status")
+    p = sub.add_parser("create"); p.add_argument("--path", default="~/.dotfiles")
+    p = sub.add_parser("connect"); p.add_argument("url"); p.add_argument("--path", default="~/.dotfiles")
+    p = sub.add_parser("status"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("init"); p.add_argument("--path", default="~/.dotfiles")
+    p = sub.add_parser("install-remote"); p.add_argument("path")
+    p = sub.add_parser("keep-local"); p.add_argument("path")
+    p = sub.add_parser("add"); p.add_argument("path")
+    p = sub.add_parser("ignore"); p.add_argument("path")
+    p = sub.add_parser("diff"); p.add_argument("path")
+    sub.add_parser("stage")
+    p = sub.add_parser("revert"); p.add_argument("path")
+    p = sub.add_parser("summary"); p.add_argument("--test", action="store_true")
+    p = sub.add_parser("commit"); p.add_argument("--title", required=True); p.add_argument("--body", default=""); p.add_argument("--push", action="store_true")
+    p = sub.add_parser("remote-set"); p.add_argument("url")
+    sub.add_parser("push")
+    sub.add_parser("pull")
+    p = sub.add_parser("tag-create"); p.add_argument("name", nargs="?", default="")
+    sub.add_parser("tag-push")
+    p = sub.add_parser("branch-create"); p.add_argument("name")
+    p = sub.add_parser("branch-switch"); p.add_argument("name")
+    sub.add_parser("branch-merge-main")
+    sub.add_parser("commit-initial")
+    sub.add_parser("scheduled")
+    sub.add_parser("install-hook")
+    sub.add_parser("install-cli")
+    sub.add_parser("install-alias")
+    sub.add_parser("install-deps")
+    p = sub.add_parser("config"); p.add_argument("operation", choices=("show", "set")); p.add_argument("key", nargs="?"); p.add_argument("value", nargs="?"); p.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.action == "setup-status":
+            value = setup_status()
+            print(json.dumps(value, ensure_ascii=True))
+        elif args.action in ("create", "init"):
+            create_repo(args.path)
+        elif args.action == "connect":
+            connect_repo(args.url, args.path)
+        elif args.action == "status":
+            value = setup_status()
+            print(json.dumps(value, ensure_ascii=True) if args.json else value["summary"])
+        elif args.action == "remote-set":
+            set_remote(args.url)
+        elif args.action == "push":
+            push_current()
+        elif args.action == "pull":
+            pull_current()
+        elif args.action == "tag-create":
+            tag_current(args.name)
+        elif args.action == "tag-push":
+            push_tags()
+        elif args.action == "branch-create":
+            create_branch(args.name)
+        elif args.action == "branch-switch":
+            switch_branch(args.name)
+        elif args.action == "branch-merge-main":
+            merge_current_into_main()
+        elif args.action == "install-remote":
+            install_remote_file(args.path)
+        elif args.action == "keep-local":
+            path, target = resolve_home_file(args.path)
+            if target.is_dir():
+                raise RuntimeError("This conflict is a directory. It was left unchanged.")
+            git("add", "--", path)
+            print(f"Kept and staged your HOME copy of {path}.")
+        elif args.action == "add":
+            git("add", "--", safe_path(args.path))
+        elif args.action == "ignore":
+            add_ignore(safe_path(args.path))
+        elif args.action == "diff":
+            print(git("diff", "HEAD", "--", safe_path(args.path), check=False).stdout)
+        elif args.action == "stage":
+            git("add", "-u")
+        elif args.action == "revert":
+            git("restore", "--worktree", "--staged", "--", safe_path(args.path))
+        elif args.action == "summary":
+            if not args.test:
+                files, error = entries()
+                if error or not any(not row["untracked"] for row in files):
+                    raise RuntimeError(error or "No tracked changes to summarize.")
+                if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                    git("add", "-u")
+                gitleaks_scan()
+            print(ask_backend(diff_text(), args.test))
+        elif args.action == "commit":
+            print(perform_commit(args.title, args.body, args.push), end="")
+        elif args.action == "commit-initial":
+            if not repo_exists() or has_commit():
+                raise RuntimeError("This is not an empty new project.")
+            git("add", "-A")
+            if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                raise RuntimeError("There are no files to commit after the default excludes.")
+            gitleaks_scan()
+            summary = ask_backend(diff_text())
+            print(perform_commit(dt.date.today().isoformat(), summary))
+        elif args.action == "scheduled":
+            scheduled()
+        elif args.action == "install-hook":
+            print(install_hook())
+        elif args.action == "install-cli":
+            print(install_cli())
+        elif args.action == "install-alias":
+            install_alias()
+            print("Added the dot shell shortcut without replacing your shell config.")
+        elif args.action == "install-deps":
+            install_dependencies()
+        elif args.action == "config":
+            value = config()
+            if args.operation == "show":
+                print(json.dumps(value, indent=2) if args.json else json.dumps(value))
+            else:
+                if not args.key or args.value is None:
+                    raise RuntimeError("config set requires a key and value")
+                allowed = {"provider": {"auto", "ollama", "gemini", "gemini-api", "claude", "anthropic-api", "codex", "sgpt", "llm", "openai", "chatgpt", "xai", "grok", "custom"},
+                           "schedule": {"off", "daily", "weekly", "monthly"}}
+                if args.key not in DEFAULT_CONFIG:
+                    raise RuntimeError("Unknown config key.")
+                if args.key in allowed and args.value not in allowed[args.key]:
+                    raise RuntimeError("Unsupported value for " + args.key)
+                if args.key == "time" and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", args.value):
+                    raise RuntimeError("Time must use HH:MM in 24-hour time.")
+                value[args.key] = args.value
+                if args.key == "autoPush":
+                    value[args.key] = args.value.lower() in ("1", "true", "yes", "on")
+                if args.key == "repoPath":
+                    value[args.key] = str(selected_repo(args.value))
+                save_config(value)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"omadot: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
