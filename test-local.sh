@@ -47,14 +47,18 @@ else
   cp -r "$SCRIPT_DIR/." "$TARGET_DIR/"
   rm -rf "$TARGET_DIR/.git" "$TARGET_DIR/.github" "$TARGET_DIR/$(basename "${BASH_SOURCE[0]}")"
 fi
+chmod 755 "$TARGET_DIR/bin/omadot"
 
-echo "==> Rescanning and enabling $PLUGIN_ID..."
-if command -v omarchy-shell >/dev/null 2>&1; then
-  omarchy-shell shell rescanPlugins
+echo "==> Enabling $PLUGIN_ID..."
+if command -v omarchy >/dev/null 2>&1; then
+  omarchy plugin enable "$PLUGIN_ID" >/dev/null 2>&1 || true
 fi
 
 if command -v omarchy >/dev/null 2>&1; then
-  omarchy plugin enable "$PLUGIN_ID" >/dev/null 2>&1 || true
+  echo "==> Restarting Omarchy shell to load fresh plugin QML..."
+  omarchy restart shell
+elif command -v omarchy-shell >/dev/null 2>&1 && omarchy-shell shell ping >/dev/null 2>&1; then
+  omarchy-shell shell reloadPlugins
 fi
 
 echo "Done! $PLUGIN_ID is updated and active."

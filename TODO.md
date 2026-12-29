@@ -1,5 +1,10 @@
 # omadot roadmap
 
+## First snapshot review
+
+- [x] Show every reviewable file before the initial commit, grouped by directory, with individual and whole-group ignore actions.
+- [x] Keep Omarchy plugin source out of the snapshot; rely on the plugin URL manifest and bootstrap installer.
+
 ## 1. Remote backup and sync
 
 - [x] Let a new project add or change an `origin` URL from the panel.

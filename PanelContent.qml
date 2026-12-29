@@ -29,6 +29,7 @@ Item {
   property string branchChoice: ""
   property string tagNameText: ""
   property bool confirmTag: false
+  property var expandedGroups: ({})
   property string commitTitle: new Date().toISOString().slice(0, 10)
   property string commitBody: ""
   property string diffPreview: ""
@@ -38,6 +39,48 @@ Item {
   readonly property color dim: Qt.darker(foreground, 1.5)
   readonly property color accent: Commons.Color.accent
   readonly property var reviewItems: (status.review || []).filter(function(item) { return item.state !== "same" && item.state !== "kept" })
+  readonly property var setupRows: {
+    const rootNode = { key: "", files: [], children: ({}), count: 0 }
+    const files = status.files || []
+    for (let i = 0; i < files.length; i++) {
+      const path = String(files[i].path)
+      const parts = path.split("/")
+      let node = rootNode
+      node.count++
+      for (let part = 0; part < parts.length - 1; part++) {
+        const key = node.key ? node.key + parts[part] + "/" : parts[part] + "/"
+        if (!node.children[key]) node.children[key] = { key: key, files: [], children: ({}), count: 0 }
+        node = node.children[key]
+        node.count++
+      }
+      node.files.push(path)
+    }
+
+    const rows = []
+    function addFiles(node, depth) {
+      const paths = node.files.slice().sort()
+      for (let i = 0; i < paths.length; i++)
+        rows.push({ kind: "file", path: paths[i], depth: depth })
+    }
+    function addGroups(node, depth) {
+      const keys = Object.keys(node.children).sort()
+      for (let i = 0; i < keys.length; i++) {
+        const child = node.children[keys[i]]
+        rows.push({ kind: "group", key: child.key, count: child.count, depth: depth })
+        if (expandedGroups[child.key]) {
+          addFiles(child, depth + 1)
+          addGroups(child, depth + 1)
+        }
+      }
+    }
+    if (rootNode.files.length) {
+      rows.push({ kind: "home", key: strings.t("setup.homeRoot"), count: rootNode.files.length, depth: 0, paths: rootNode.files })
+      if (expandedGroups["__home__"])
+        addFiles(rootNode, 1)
+    }
+    addGroups(rootNode, 0)
+    return rows
+  }
   implicitHeight: main.implicitHeight
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -52,6 +95,33 @@ Item {
     actionProc.running = true
   }
   function saveSetting(key, value) { run(["config", "set", key, String(value)]) }
+  function toggleGroup(key) {
+    const next = Object.assign({}, expandedGroups)
+    next[key] = !next[key]
+    expandedGroups = next
+  }
+  function ignoreSetupGroup(group) {
+    if (group.kind === "home")
+      run(["ignore-group"].concat(group.paths))
+    else
+      run(["ignore-group", "--directory", group.key])
+  }
+  function installRequirements() {
+    const dependencies = status.dependencies || ({})
+    const missing = []
+    if (!dependencies.git) missing.push("git")
+    if (!dependencies.gitleaks) missing.push("gitleaks")
+    if (missing.length === 0) { refresh(); return }
+    const bin = (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy") + "/bin"
+    try {
+      Quickshell.execDetached([bin + "/omarchy-launch-floating-terminal-with-presentation", bin + "/omarchy-pkg-add " + missing.join(" ")])
+      waitingForPackages = true
+      message = ""
+    } catch (e) {
+      waitingForPackages = false
+      message = strings.t("setup.installLaunchFailed") + ": " + String(e)
+    }
+  }
   function startCreate() {
     if (!status.dependencies || !status.dependencies.gitleaks) { message = strings.t("setup.installBeforeCreate"); return }
     run(["create", "--path", repoPathText])
@@ -109,10 +179,11 @@ Item {
     stdout: StdioCollector { onStreamFinished: if (text.trim() !== "") root.message = text.trim().slice(-1200) }
     stderr: StdioCollector { onStreamFinished: if (text.trim() !== "") root.message = text.trim().slice(-1200) }
     onExited: function(code) {
+      if (code !== 0) root.waitingForPackages = false
       if (code !== 0 && root.message === "") root.message = strings.t("setup.actionFailed")
       if (code === 0 && root.message === "") root.message = strings.t("setup.done")
       if (code === 0 && root.confirmTag) root.confirmTag = false
-      if (root.message.indexOf("package installer") >= 0) root.waitingForPackages = true
+      if (code === 0 && root.message.indexOf("package installer") >= 0) root.waitingForPackages = true
       root.refresh()
       if (root.hostWidget && root.hostWidget.refresh) root.hostWidget.refresh()
     }
@@ -234,7 +305,7 @@ Item {
                 text: strings.t("setup.installRequirements")
                 iconText: "󰚰"
                 bordered: true
-                onClicked: { root.waitingForPackages = true; root.run(["install-deps"]) }
+                onClicked: root.installRequirements()
               }
               Text { width: parent.width; visible: root.waitingForPackages; textFormat: Text.PlainText; text: strings.t("setup.installing"); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
             }
@@ -298,18 +369,71 @@ Item {
           spacing: Style.space(10)
           PanelSectionHeader { text: strings.t("setup.firstSection"); foreground: root.foreground }
           Text { width: parent.width; textFormat: Text.PlainText; text: strings.t("setup.firstDescription").arg(Commons.I18n.formatNumber(Number(root.status.pending || 0))); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.body; wrapMode: Text.Wrap }
+          Text { width: parent.width; textFormat: Text.PlainText; text: strings.t("setup.reviewGroups"); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap }
+          Text {
+            visible: !!root.status.scanTruncated
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("setup.scanStopped").arg(root.status.scanTruncatedAt || "HOME")
+            color: Commons.Color.urgent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
+          Button {
+            visible: !!root.status.scanTruncated && !!root.status.scanTruncatedAt && root.status.scanTruncatedAt !== "HOME"
+            text: strings.t("setup.ignoreScannedFolder").arg(root.status.scanTruncatedAt)
+            onClicked: root.run(["ignore-group", "--directory", root.status.scanTruncatedAt])
+          }
+          Text {
+            visible: Number(root.status.skippedLargeFiles || 0) > 0
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("setup.skippedLarge").arg(Commons.I18n.formatNumber(Number(root.status.skippedLargeFiles || 0)))
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
           Repeater {
-            model: root.status.files || []
+            model: root.setupRows
             delegate: Row {
-              id: firstFile
+              id: setupRow
               required property var modelData
               width: body.width
+              x: Style.space(12) * setupRow.modelData.depth
               spacing: Style.space(8)
-              Text { width: parent.width - ignore.width - Style.space(12); textFormat: Text.PlainText; text: firstFile.modelData.path; color: root.foreground; font.family: Style.font.family; font.pixelSize: Style.font.body; elide: Text.ElideMiddle; anchors.verticalCenter: parent.verticalCenter }
-              Button { id: ignore; text: strings.t("setup.ignoreFile"); onClicked: root.run(["ignore", firstFile.modelData.path]) }
+              Text {
+                width: parent.width - (setupRow.modelData.kind === "file" ? ignoreFile.width : ignoreGroup.width + groupToggle.width) - Style.space(20)
+                textFormat: Text.PlainText
+                text: setupRow.modelData.kind === "file" ? setupRow.modelData.path
+                  : setupRow.modelData.key + " · " + strings.t("setup.groupCount").arg(Commons.I18n.formatNumber(setupRow.modelData.count))
+                color: setupRow.modelData.kind === "file" ? root.dim : root.foreground
+                font.family: Style.font.family
+                font.pixelSize: setupRow.modelData.kind === "file" ? Style.font.caption : Style.font.body
+                elide: Text.ElideMiddle
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              Button {
+                id: groupToggle
+                visible: setupRow.modelData.kind !== "file"
+                text: root.expandedGroups[setupRow.modelData.kind === "home" ? "__home__" : setupRow.modelData.key] ? strings.t("setup.hideGroup") : strings.t("setup.reviewGroup")
+                onClicked: root.toggleGroup(setupRow.modelData.kind === "home" ? "__home__" : setupRow.modelData.key)
+              }
+              Button {
+                id: ignoreGroup
+                visible: setupRow.modelData.kind !== "file"
+                text: strings.t("setup.ignoreGroup")
+                onClicked: root.ignoreSetupGroup(setupRow.modelData)
+              }
+              Button {
+                id: ignoreFile
+                visible: setupRow.modelData.kind === "file"
+                text: strings.t("setup.ignoreFile")
+                onClicked: root.run(["ignore", setupRow.modelData.path])
+              }
             }
           }
-          Text { visible: root.status.pending > (root.status.files || []).length; width: parent.width; textFormat: Text.PlainText; text: strings.t("setup.moreFiles").arg(Commons.I18n.formatNumber(root.status.pending - (root.status.files || []).length)); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption }
           BorderSurface {
             width: parent.width
             implicitHeight: firstCommitColumn.implicitHeight + Style.space(24)
@@ -322,7 +446,7 @@ Item {
               anchors.margins: Style.space(12)
               spacing: Style.space(8)
               Text { width: parent.width; textFormat: Text.PlainText; text: strings.t("setup.firstConfirm"); color: root.foreground; font.family: Style.font.family; font.pixelSize: Style.font.body; wrapMode: Text.Wrap }
-              Button { text: strings.t("setup.createFirstCommit"); iconText: "󰄬"; bordered: true; enabled: root.status.pending > 0 && root.status.dependencies && root.status.dependencies.gitleaks; onClicked: root.run(["commit-initial"]) }
+              Button { text: strings.t("setup.createFirstCommit"); iconText: "󰄬"; bordered: true; enabled: root.status.pending > 0 && !root.status.scanTruncated && root.status.dependencies && root.status.dependencies.gitleaks; onClicked: root.run(["commit-initial"]) }
             }
           }
         }

@@ -14,10 +14,12 @@ The service places omadot on the right side of the bar if it is not already ther
 
 Choose one path in the panel:
 
-- **Start a new dotfiles project** asks where to create the bare repository (default `~/.dotfiles`). It creates the repository without checking out or changing HOME files. Review the current file list, ignore anything you don’t want tracked, then choose **Create first commit**. That is the explicit step that snapshots the files. The commit title is today’s date; AI writes the body when available, otherwise omadot uses a changed-file summary.
+- **Start a new dotfiles project** asks where to create the bare repository (default `~/.dotfiles`). It creates the repository without checking out or changing HOME files. Every reviewable file appears below, grouped by directory. Expand a group to review or ignore individual files, or ignore the entire group, then choose **Create first commit**. Omadot omits plugin source directories and records installed plugin URLs in its plugin manifest instead. The commit title is today’s date; AI writes the body when available, otherwise omadot uses a changed-file summary.
 - **Use an existing project** asks for a Git URL and destination folder. It clones the repository as a bare repo and does not check files out. The review shows matching, missing, and conflicting files. **Keep my copy** stages the existing HOME version. **Install repo copy** first saves an existing file under `~/.local/state/omadot/backups/`, then installs the repository version. Unsupported symlink or directory cases stay untouched for manual handling.
 
-The default exclude list omits the repository itself, Omarchy plugins, common credentials, SSH host/key files, and Gemini session data. Gitleaks scans staged content before omadot commits. The generated hook also scans `dot` commits and refreshes manifests only after omadot has established ownership; existing metadata files are preserved.
+Omadot uses its own excludes, not `~/.gitignore`, for the initial review. It omits plugin source, caches, tool/package stores, personal media and document folders, common credentials, SSH host/key files, and Gemini session data. Scanning stops at 20,000 filesystem entries, 5,000 review files, or 256 MiB, and the initial commit stays disabled until any stopped folder is excluded. Individual files over 20 MiB are left out and counted in the panel. Gitleaks scans staged content before omadot commits. The generated hook also scans `dot` commits and refreshes manifests only after omadot has established ownership; existing metadata files are preserved.
+
+The first snapshot review is a collapsed folder tree: open folders to browse subfolders and files, or exclude a whole folder before committing. Status scans read omadot's local exclude rules once per scan.
 
 ## Daily use
 

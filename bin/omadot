@@ -4,6 +4,7 @@
 
 import argparse
 import datetime as dt
+import fnmatch
 import json
 import os
 import re
@@ -24,11 +25,25 @@ DEFAULT_CONFIG = {
     "model": "", "command": "", "schedule": "off", "time": "20:00",
     "autoPush": False,
 }
+MAX_SCAN_ENTRIES = 20000
+MAX_REVIEW_FILES = 5000
+MAX_REVIEW_FILE_BYTES = 20 * 1024 * 1024
+MAX_REVIEW_TOTAL_BYTES = 256 * 1024 * 1024
 EXCLUDES = [
     ".config/omarchy/plugins/*", ".config/omadot/", "*auth*", "*token*", "*secret*", "*credential*",
     "*.pem", "*.key", ".ssh/id_*", ".ssh/known_hosts",
     ".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/tmp/",
     ".gemini/history/", ".gemini/antigravity-cli/", ".local/state/omadot/",
+    ".cache/", ".local/share/Trash/", ".local/share/Steam/", ".local/share/containers/",
+    ".local/share/flatpak/", ".local/share/uv/", ".local/share/pipx/", ".local/share/pnpm/",
+    ".local/share/pip/", ".local/share/virtualenvs/", ".npm/", ".cargo/registry/", ".rustup/", ".var/",
+    ".local/share/nvim/mason/", ".local/share/nvim/lazy/", ".local/share/nvim/site/",
+    "node_modules/", "target/", ".venv/", "venv/", "__pycache__/",
+    "go/pkg/mod/", ".cache/go-build/", ".local/share/mise/",
+    ".mozilla/firefox/", ".config/chromium/", ".config/google-chrome/", ".config/BraveSoftware/",
+    ".bash_history", ".zsh_history", ".python_history", ".lesshst", ".wget-hsts", ".netrc",
+    "Documents/", "Downloads/", "Pictures/", "Videos/", "Music/", "Public/", "git-history/", "*backup*/",
+    "wallpapers/", "backgrounds/", ".config/omarchy/lock-videos/",
 ]
 
 
@@ -81,7 +96,10 @@ def selected_repo(raw):
 
 
 def dependencies():
-    return {"git": shutil.which("git") is not None, "gitleaks": shutil.which("gitleaks") is not None}
+    return {
+        "git": shutil.which("git") is not None or Path("/usr/bin/git").is_file(),
+        "gitleaks": shutil.which("gitleaks") is not None or Path("/usr/bin/gitleaks").is_file(),
+    }
 
 
 def repo_exists():
@@ -106,6 +124,30 @@ def sync_excludes():
     additions = [line for line in [relative_repo, *EXCLUDES] if line not in existing.splitlines()]
     if additions:
         target.write_text(existing + ("" if not existing or existing.endswith("\n") else "\n") + "\n".join(additions) + "\n")
+
+
+def app_excluded(path, local_rules=()):
+    if any(path == rule or (rule.endswith("/") and path.startswith(rule)) for rule in local_rules):
+        return True
+    parts = path.split("/")
+    prefixes = ["/".join(parts[:index]) for index in range(1, len(parts) + 1)]
+    for raw in EXCLUDES:
+        pattern = raw.strip()
+        if not pattern or pattern.startswith("#"):
+            continue
+        if pattern.endswith("/"):
+            prefix = pattern.rstrip("/")
+            if "/" not in prefix:
+                if any(fnmatch.fnmatchcase(part, prefix) for part in parts):
+                    return True
+            elif path == prefix or path.startswith(prefix + "/"):
+                return True
+        elif "/" in pattern:
+            if any(fnmatch.fnmatchcase(prefix, pattern) for prefix in prefixes):
+                return True
+        elif any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+            return True
+    return False
 
 
 def configure_repo(path, mode):
@@ -190,7 +232,7 @@ if [[ "$managed" == true ]]; then
   else
     printf '[]\n' > "$meta/omarchy-plugins.json"
   fi
-  "${git[@]}" add -- .local/share/dotfiles-meta
+  "${git[@]}" add -f -- .local/share/dotfiles-meta
 else
   printf '%s\n' 'omadot: existing package metadata and repository files were left untouched.'
 fi
@@ -248,12 +290,13 @@ def connect_repo(url, raw):
     print("Repository connected without checking out or replacing any HOME files.")
 
 
-def entries():
+def entries(include_untracked=True):
+    scan = {"truncated": False, "truncatedAt": "", "skippedLarge": 0}
     if not repo_exists():
-        return [], ""
-    result = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False, text=False)
+        return [], "", scan
+    result = git("status", "--porcelain=v1", "-z", "--untracked-files=no", check=False, text=False)
     if result.returncode:
-        return [], result.stderr.decode(errors="replace").strip()
+        return [], result.stderr.decode(errors="replace").strip(), scan
     parts = result.stdout.decode(errors="surrogateescape").split("\0")
     files = []
     index = 0
@@ -265,15 +308,80 @@ def entries():
         state, path = item[:2], item[3:]
         if state[0] in "RC" or state[1] in "RC":
             index += 1
-        files.append({"path": path, "status": state, "untracked": state == "??"})
-    return files, ""
+        files.append({"path": path, "status": state, "untracked": False})
+    if not include_untracked:
+        return files, "", scan
+
+    tracked_result = git("ls-files", "-z", check=False, text=False)
+    tracked = {path.decode(errors="surrogateescape") for path in tracked_result.stdout.split(b"\0") if path}
+    repository = repo_dir()
+    try:
+        repository_relative = repository.relative_to(HOME).as_posix().rstrip("/")
+    except ValueError:
+        repository_relative = ""
+    stack = [(HOME, "", 0)]
+    scanned = 0
+    total_bytes = 0
+    untracked = []
+    try:
+        local_rules = (repository / "info/omadot-exclude").read_text().splitlines()
+    except OSError:
+        local_rules = []
+    while stack and not scan["truncated"]:
+        directory, relative, depth = stack.pop()
+        try:
+            children = os.scandir(directory)
+        except OSError:
+            continue
+        with children:
+            for entry in children:
+                scanned += 1
+                if scanned > MAX_SCAN_ENTRIES:
+                    scan.update(truncated=True, truncatedAt=relative or "HOME")
+                    break
+                path = f"{relative}/{entry.name}" if relative else entry.name
+                try:
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if entry.name == ".git" or (repository_relative and (path == repository_relative or path.startswith(repository_relative + "/"))):
+                    continue
+                if app_excluded(path + ("/" if is_directory else ""), local_rules):
+                    continue
+                if is_directory:
+                    if (Path(entry.path) / ".git").exists():
+                        continue
+                    if depth >= 30:
+                        scan.update(truncated=True, truncatedAt=relative or "HOME")
+                        break
+                    stack.append((Path(entry.path), path, depth + 1))
+                    continue
+                if path in tracked:
+                    continue
+                try:
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                if size > MAX_REVIEW_FILE_BYTES:
+                    scan["skippedLarge"] += 1
+                    continue
+                if total_bytes + size > MAX_REVIEW_TOTAL_BYTES:
+                    scan.update(truncated=True, truncatedAt=relative or "HOME")
+                    break
+                total_bytes += size
+                untracked.append({"path": path, "status": "??", "untracked": True})
+                if len(untracked) >= MAX_REVIEW_FILES:
+                    scan.update(truncated=True, truncatedAt=relative or "HOME")
+                    break
+    files.extend(untracked)
+    return files, "", scan
 
 
 def tree_items():
     if not has_commit():
         return []
     result = git("ls-tree", "-r", "-z", "HEAD", check=False, text=False)
-    current, _ = entries()
+    current, _, _ = entries(include_untracked=False)
     current_by_path = {row["path"]: row["status"] for row in current}
     items = []
     for row in result.stdout.split(b"\0"):
@@ -374,7 +482,7 @@ def push_tags():
 
 
 def require_clean_tracked_worktree(action):
-    pending, error = entries()
+    pending, error, _ = entries(include_untracked=False)
     if error:
         raise RuntimeError(error)
     if any(not item["untracked"] for item in pending):
@@ -475,7 +583,7 @@ def push_current():
 def pull_current():
     if not has_commit():
         raise RuntimeError("Create a commit before pulling.")
-    pending, error = entries()
+    pending, error, _ = entries(include_untracked=False)
     if error:
         raise RuntimeError(error)
     if any(not item["untracked"] for item in pending):
@@ -509,7 +617,7 @@ def pull_current():
 def setup_status():
     ready = repo_exists()
     items = tree_items() if ready else []
-    pending, error = entries() if ready else ([], "")
+    pending, error, scan = entries() if ready else ([], "", {"truncated": False, "truncatedAt": "", "skippedLarge": 0})
     value = config()
     hook_path = repo_dir() / "hooks/pre-commit"
     try:
@@ -530,12 +638,15 @@ def setup_status():
         "dependencies": dependencies(),
         "shellAlias": alias_installed(),
         "hook": hook,
-        "pending": len(pending), "files": pending[:100], "error": error,
+        "pending": len(pending), "files": pending, "error": error,
         "trackedPending": sum(1 for item in pending if not item["untracked"]),
         "review": items[:200],
         "reviewCount": len(items),
         "differentCount": sum(1 for item in items if item["state"] not in ("same", "kept")),
         "reviewTruncated": len(items) > 200,
+        "scanTruncated": scan["truncated"],
+        "scanTruncatedAt": scan["truncatedAt"],
+        "skippedLargeFiles": scan["skippedLarge"],
         "summary": error or (f"{len(pending)} pending changes" if pending else "Clean"),
     }
 
@@ -546,6 +657,12 @@ def add_ignore(path):
     existing = target.read_text() if target.exists() else ""
     if path not in existing.splitlines():
         target.write_text(existing + ("" if not existing or existing.endswith("\n") else "\n") + path + "\n")
+    local = repo_dir() / "info/omadot-exclude"
+    local.parent.mkdir(parents=True, exist_ok=True)
+    rules = local.read_text().splitlines() if local.exists() else []
+    if path not in rules:
+        with local.open("a") as output:
+            output.write(path + "\n")
 
 
 def resolve_home_file(path):
@@ -716,14 +833,32 @@ def install_dependencies():
     if not missing:
         print("Git and Gitleaks are ready.")
         return
-    if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
-        command = "omarchy-pkg-add " + " ".join(missing)
-        subprocess.Popen(["omarchy-launch-floating-terminal-with-presentation", command], start_new_session=True)
-    elif shutil.which("pkexec") and shutil.which("pacman"):
-        subprocess.Popen(["pkexec", "/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--", *missing], start_new_session=True)
-    else:
-        raise RuntimeError("Could not find Omarchy's package installer or polkit. Install Git and Gitleaks through the Setup screen on Omarchy.")
-    print("Omarchy opened its package installer. Return here when it finishes.")
+    omarchy_bin = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "bin"
+    launcher = str(omarchy_bin / "omarchy-launch-floating-terminal-with-presentation")
+    package_installer = str(omarchy_bin / "omarchy-pkg-add")
+    if not os.access(launcher, os.X_OK):
+        launcher = shutil.which("omarchy-launch-floating-terminal-with-presentation") or launcher
+    if not os.access(package_installer, os.X_OK):
+        package_installer = shutil.which("omarchy-pkg-add") or package_installer
+    if not os.access(launcher, os.X_OK) or not os.access(package_installer, os.X_OK):
+        raise RuntimeError("Omarchy's terminal or package installer was not found. Check the Omarchy installation and try again.")
+    command = shlex.join([package_installer, *missing])
+    environment = os.environ.copy()
+    environment["PATH"] = str(omarchy_bin) + os.pathsep + environment.get("PATH", "")
+    try:
+        process = subprocess.Popen(
+            [launcher, command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=environment,
+        )
+        try:
+            code = process.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            code = None
+    except OSError as error:
+        raise RuntimeError(f"Could not open Omarchy's package installer: {error}") from error
+    if code not in (None, 0):
+        raise RuntimeError(f"Omarchy's terminal launcher exited with status {code}; no installer window opened.")
+    print("Opened Omarchy's package installer. Approve the package install there, then return to this panel.")
 
 
 def scheduled():
@@ -739,7 +874,7 @@ def scheduled():
         state = {}
     if state.get("lastRun") == key:
         return
-    files, error = entries()
+    files, error, _ = entries(include_untracked=False)
     if error or not any(not row["untracked"] for row in files):
         return
     git("add", "-u")
@@ -767,6 +902,7 @@ def main():
     p = sub.add_parser("keep-local"); p.add_argument("path")
     p = sub.add_parser("add"); p.add_argument("path")
     p = sub.add_parser("ignore"); p.add_argument("path")
+    p = sub.add_parser("ignore-group"); p.add_argument("--directory", action="store_true"); p.add_argument("paths", nargs="+")
     p = sub.add_parser("diff"); p.add_argument("path")
     sub.add_parser("stage")
     p = sub.add_parser("revert"); p.add_argument("path")
@@ -824,9 +960,14 @@ def main():
             git("add", "--", path)
             print(f"Kept and staged your HOME copy of {path}.")
         elif args.action == "add":
-            git("add", "--", safe_path(args.path))
+            git("add", "-f", "--", safe_path(args.path))
         elif args.action == "ignore":
             add_ignore(safe_path(args.path))
+        elif args.action == "ignore-group":
+            paths = list(dict.fromkeys(safe_path(path) for path in args.paths))
+            for path in paths:
+                add_ignore(path.rstrip("/") + "/" if args.directory else path)
+            print(f"Ignored {len(paths)} reviewed files.")
         elif args.action == "diff":
             print(git("diff", "HEAD", "--", safe_path(args.path), check=False).stdout)
         elif args.action == "stage":
@@ -835,7 +976,7 @@ def main():
             git("restore", "--worktree", "--staged", "--", safe_path(args.path))
         elif args.action == "summary":
             if not args.test:
-                files, error = entries()
+                files, error, _ = entries(include_untracked=False)
                 if error or not any(not row["untracked"] for row in files):
                     raise RuntimeError(error or "No tracked changes to summarize.")
                 if git("diff", "--cached", "--quiet", check=False).returncode == 0:
@@ -847,7 +988,15 @@ def main():
         elif args.action == "commit-initial":
             if not repo_exists() or has_commit():
                 raise RuntimeError("This is not an empty new project.")
-            git("add", "-A")
+            files, error, scan = entries()
+            if error:
+                raise RuntimeError(error)
+            if scan["truncated"]:
+                raise RuntimeError(f"Initial scan reached its safety limit in {scan['truncatedAt']}. Ignore that folder or review a smaller HOME selection before committing.")
+            paths = [item["path"] for item in files]
+            if not paths:
+                raise RuntimeError("There are no reviewable files left after the excludes.")
+            git("add", "-f", "-A", "--", *paths)
             if git("diff", "--cached", "--quiet", check=False).returncode == 0:
                 raise RuntimeError("There are no files to commit after the default excludes.")
             gitleaks_scan()

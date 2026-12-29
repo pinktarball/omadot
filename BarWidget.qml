@@ -26,6 +26,10 @@ BarWidget {
 
   function close() { popupOpen = false }
   function refresh() { statusProcess.running = true }
+  function refreshPanel() {
+    if (panelLoader.item && panelLoader.item["refresh"])
+      panelLoader.item["refresh"]()
+  }
 
   onBarChanged: refresh()
   Component.onCompleted: refresh()
@@ -58,7 +62,10 @@ BarWidget {
     active: root.condition === "error"
     tooltipText: root.condition === "error" ? root.summary : (root.condition === "setup" ? strings.t("setup.welcomeTip") : (root.pendingCount ? strings.t("panel.pending", root.pendingCount).arg(Commons.I18n.formatNumber(root.pendingCount)) : strings.t("panel.clean")))
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.LeftButton) root.popupOpen = !root.popupOpen
+      if (mouseButton === Qt.LeftButton) {
+        root.popupOpen = !root.popupOpen
+        if (root.popupOpen) Qt.callLater(root.refreshPanel)
+      }
       else root.refresh()
     }
   }
@@ -78,6 +85,7 @@ BarWidget {
       onLoaded: {
         if ("hostWidget" in item) item["hostWidget"] = root
         if ("bar" in item) item["bar"] = root.bar
+        if (root.popupOpen && item["refresh"]) item["refresh"]()
       }
     }
   }
